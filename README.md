@@ -6,11 +6,10 @@ QO-100 wideband DATV receiver for Windows: live spectrum, one picture (MANUAL) o
 every station on the air (AUTO). For an SDR running the Tezuka firmware, connected by Ethernet.
 Tested only with a FISHBall / PlutoSky Z7020.
 
-## Run
+## Download
 
-    py -m venv .venv
-    .venv\Scripts\python -m pip install -r requirements.txt
-    .venv\Scripts\python tezukatv.py
+**[Download TezukaTV for Windows](https://github.com/HB9IIU/TezukaTV/releases/latest)** (the `.zip` file):
+unzip it anywhere and double-click `TezukaTV.bat`. Nothing needs to be installed.
 
 The board is found on the network by itself (`find_pluto.py`); its address is kept in `board.json`.
 
