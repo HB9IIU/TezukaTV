@@ -467,6 +467,8 @@ CREDITS = f"""
 <tr><td><b>mpv</b>, the video player</td><td>the mpv developers<br>(Windows build: shinchiro)</td><td>{link("https://mpv.io", "mpv.io")}</td></tr>
 <tr><td><b>Also</b></td><td colspan="2">FFmpeg, libiio (Analog Devices), Python, Qt and PyQt,<br>pyqtgraph, NumPy, python-mpv</td></tr>
 </table>
+<p align="center">Based on OnAir by Kristijonas Adomaitis - {link("https://on-air.dev", "https://on-air.dev")}<br>
+OnAir contributors: {link("https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md", "https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md")}</p>
 <p align="center">And thanks to BATC, AMSAT-DL and Es'hailSat for QO-100<br>and to everyone who transmits on it.</p>
 <p align="center">TezukaTV by HB9IIU, written with Claude
 <img src="{(HERE / "assets" / "claude.png").as_posix()}" width="22" height="22" style="vertical-align: middle"></p>

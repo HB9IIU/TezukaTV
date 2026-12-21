@@ -39,4 +39,7 @@ double-click `TezukaTV.bat`. Nothing needs to be installed.
 
 ## Thanks to
 
-OnAir (Kristijonas Adomaitis), `ot_sdr` and OpenReceiver (DH1RK), Tezuka firmware, Maia SDR, mpv.
+Based on OnAir by Kristijonas Adomaitis - https://on-air.dev\
+OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
+Also: `ot_sdr` and OpenReceiver (DH1RK), Tezuka firmware, Maia SDR, mpv.

@@ -61,7 +61,10 @@ You need an SDR with the Tezuka firmware on your network (Ethernet), receiving Q
 
 If Windows asks whether to run it: "More info", then "Run anyway".
 
-Uses software of others: OnAir (K. Adomaitis) and ot_sdr (DH1RK), GPL-3.0, sources at
+Based on OnAir by Kristijonas Adomaitis - https://on-air.dev
+OnAir contributors: https://github.com/adswill/OnAir-SDR/blob/main/CONTRIBUTORS.md
+
+Uses software of others: OnAir and ot_sdr (DH1RK), GPL-3.0, sources at
 https://github.com/DH1RK/ot-sdr-core ; mpv (GPL), https://github.com/mpv-player/mpv ,
 build from https://github.com/shinchiro/mpv-winbuild-cmake ; libiio (LGPL); Python; Qt / PyQt6 (GPL).
 """, encoding="utf-8", newline="\r\n")
