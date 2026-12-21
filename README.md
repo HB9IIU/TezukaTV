@@ -2,7 +2,7 @@
 
 # TezukaTV
 
-QO-100 wideband DATV receiver for Windows: live spectrum, one picture (MANUAL) or a picture for
+**Minimalistic but fast** QO-100 wideband DATV receiver for Windows: live spectrum, one picture (MANUAL) or a picture for
 every station on the air (AUTO). For an **SDR running the Tezuka firmware**, connected by Ethernet.
 Tested only with a FISHBall / PlutoSky Z7020.
 
