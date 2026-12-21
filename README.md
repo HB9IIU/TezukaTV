@@ -25,7 +25,7 @@ double-click `TezukaTV.bat`. Nothing needs to be installed.
 
 | Folder | Contents | From |
 |---|---|---|
-| `otsdr/` | `ot_sdr.dll` and its libraries | release zip of https://github.com/DH1RK/OpenReceiver |
+| `otsdr/` | `ot_sdr.dll` (the OnAir decoder is built into it, https://github.com/adswill/OnAir-SDR; wrapper source https://github.com/DH1RK/ot-sdr-core) and its libraries | release zip of https://github.com/DH1RK/OpenReceiver |
 | `vendor/mpv/` | `libmpv-2.dll` | `mpv-dev-x86_64` of https://github.com/shinchiro/mpv-winbuild-cmake/releases |
 | `tools/iio/` | `iio_attr.exe`, `libiio.dll` (0.26) and what they need | PothosSDR |
 
