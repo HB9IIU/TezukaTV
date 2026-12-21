@@ -11,8 +11,6 @@ tools/
 # built programs
 *.exe
 *.dll
-decoder/obj/
-decoder/rust-target/
 
 # recordings, pictures and other data
 multi-cache/
@@ -33,3 +31,6 @@ multi-cache/
 # personal settings
 ignored.json
 board.json
+
+# the portable folder made by build_portable.py
+dist/

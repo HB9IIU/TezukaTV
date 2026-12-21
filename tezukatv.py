@@ -26,9 +26,9 @@ os.environ["PATH"] = str(HERE / "vendor" / "mpv") + os.pathsep + os.environ["PAT
 import numpy as np
 import mpv
 import pyqtgraph as pg
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor, QIcon, QKeySequence, QPixmap, QShortcut
-from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 from websockets.sync.client import connect
 
 import find_pluto
@@ -454,6 +454,26 @@ HELP = """
 """
 
 
+class Load:
+    """How busy the PC's processor is, all programs together, as Task Manager shows it."""
+
+    def __init__(self):
+        self.last = self.times()
+
+    def times(self):
+        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+        ticks = [t.dwHighDateTime * 2 ** 32 + t.dwLowDateTime for t in (idle, kernel, user)]
+        return ticks[0], ticks[1] + ticks[2]  # Windows counts the idle time as part of the kernel time
+
+    def percent(self):
+        """Since the last call."""
+        idle, total = self.times()
+        idle_before, total_before = self.last
+        self.last = idle, total
+        return round(100 * (1 - (idle - idle_before) / max(total - total_before, 1)))
+
+
 class Popup(QDialog):
     """One picture of the mosaic, big. The running picture itself is moved in here and back, so it never stops."""
 
@@ -557,18 +577,25 @@ class Window(QWidget):
         # the only button: what the app is doing now; click it (or press A) to change
         self.button = QPushButton("MANUAL", self.plot)
         self.button.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
-                                  " border-radius: 5px; padding: 4px 14px; font-weight: bold; font-size: 18px; }")
+                                  " border-radius: 4px; padding: 3px 10px; font-weight: bold; font-size: 14px; }")
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.button.move(8, 8)
         self.button.clicked.connect(lambda: self.set_mode(not self.automatic))
         self.help = QPushButton("?", self.plot)
         self.help.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
-                                " border-radius: 17px; font-weight: bold; font-size: 20px; }")
-        self.help.setFixedSize(34, 34)
+                                " border-radius: 13px; font-weight: bold; font-size: 15px; }")
+        self.help.setFixedSize(26, 26)
         self.help.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.help.clicked.connect(self.show_help)
+        self.load, self.cpu = Load(), QLabel(self.plot)
+        self.cpu.setStyleSheet("color: #9d958c; background: transparent; font-size: 12px;")
+        self.cpu.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.cpu_timer = QTimer(self)
+        self.cpu_timer.timeout.connect(self.show_load)
+        self.cpu_timer.start(1500)
+        self.plot.installEventFilter(self)
         QShortcut(QKeySequence("A"), self).activated.connect(lambda: self.set_mode(not self.automatic))
         self.set_mode(True)  # start with the mosaic
         self.place_help()
@@ -579,6 +606,20 @@ class Window(QWidget):
         self.ears = QTimer(self)  # which picture may be heard: asked often, so it feels immediate
         self.ears.timeout.connect(self.follow_mouse)
         self.ears.start(150)
+
+    def show_load(self):
+        self.cpu.setText(f"CPU {self.load.percent()}%")
+        self.place_cpu()
+
+    def place_cpu(self):
+        """Top right corner of the spectrum."""
+        self.cpu.adjustSize()
+        self.cpu.move(self.plot.width() - self.cpu.width() - 10, 8)
+
+    def eventFilter(self, widget, event):
+        if widget is self.plot and event.type() == QEvent.Type.Resize:
+            self.place_cpu()
+        return super().eventFilter(widget, event)
 
     def place_help(self):
         self.help.move(self.button.x() + self.button.width() + 8,
@@ -918,6 +959,7 @@ class Window(QWidget):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.cpu_timer.stop()
         self.ears.stop()
         self.set_mode(False)
         self.single.close_player()
@@ -969,6 +1011,16 @@ def while_showing(text, job):
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]
+
+
+def only_copy():
+    """False if TezukaTV is running already: two copies would fight over the board's data.
+
+    Windows keeps the named lock until the program that made it ends, however it ends.
+    """
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    only_copy.lock = kernel.CreateMutexW(None, False, "HB9IIU.TezukaTV.running")
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
 class NoBoard(QDialog):
@@ -1029,6 +1081,9 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(HERE / "assets" / "tezukatv.ico")))
     app.setQuitOnLastWindowClosed(False)  # the small windows come and go before the main one is there
+    if not only_copy():
+        QMessageBox.information(None, "TezukaTV", "TezukaTV is already running.\n\nLook for it on the taskbar.")
+        sys.exit()
     HOST = while_showing("Looking for a board with Tezuka firmware", find_pluto.find)
     problem = "No board with Tezuka found on the network."
     receiver = None

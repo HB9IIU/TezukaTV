@@ -33,5 +33,3 @@ The radio settings and the LNB frequency are at the top of `tezukatv.py`.
 ## Thanks to
 
 OnAir (Kristijonas Adomaitis), `ot_sdr` and OpenReceiver (DH1RK), Tezuka firmware, Maia SDR, mpv.
-
-The other scripts (`test*.py`, `lesson*.py`, `decoder/`) are the experiments made while learning.
