@@ -13,7 +13,14 @@ Tested only with a FISHBall / PlutoSky Z7020.
     .venv\Scripts\python tezukatv.py
 
 The board is found on the network by itself (`find_pluto.py`); its address is kept in `board.json`.
-The radio settings and the LNB frequency are at the top of `tezukatv.py`.
+
+The LNB frequency is set in the app: **?** > **Settings (LNB)**, typed or measured with the beacon
+(kept in `settings.json`).
+
+## Portable version
+
+`.venv\Scripts\python build_portable.py` makes `dist/TezukaTV-<version>.zip`: unzip it anywhere and
+double-click `TezukaTV.bat`. Nothing needs to be installed.
 
 ## Files needed that are not in this repository
 
@@ -26,7 +33,8 @@ The radio settings and the LNB frequency are at the top of `tezukatv.py`.
 ## Use
 
 - Button top left, or key A: MANUAL / AUTO.
-- Click a station in the spectrum (MANUAL) to watch it; click a picture (AUTO) to show it big.
+- Click a station in the spectrum (MANUAL, which starts on the beacon) to watch it.
+- Click a picture (AUTO) to show it big in a window.
 - Sound plays only while the mouse is on the app (AUTO: on a picture). Mouse wheel: volume.
 - Right-click a station or its picture to ignore it, right-click it again to bring it back.
 

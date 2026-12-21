@@ -31,6 +31,7 @@ multi-cache/
 # personal settings
 ignored.json
 board.json
+settings.json
 
 # the portable folder made by build_portable.py
 dist/

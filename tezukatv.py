@@ -1,6 +1,6 @@
 """TezukaTV: the QO-100 spectrum in a window, with two modes (button top left, or the A key).
 
-MANUAL     click a station in the spectrum to watch it, click it again to stop
+MANUAL     starts with the beacon; click a station in the spectrum to watch it
 AUTO       every station on the air gets a picture; sound only while pointing at one, a click opens one big in a window
 Right-click a picture or a station in the spectrum to ignore it, right-click it again to bring it back.
 
@@ -12,6 +12,7 @@ from ctypes import wintypes
 import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -26,8 +27,8 @@ os.environ["PATH"] = str(HERE / "vendor" / "mpv") + os.pathsep + os.environ["PAT
 import numpy as np
 import mpv
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QCursor, QIcon, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QCursor, QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget
 from websockets.sync.client import connect
 
@@ -36,14 +37,28 @@ import live
 
 VERSION = "1.0.0"
 HOST = None                    # the board's address: found at the start (find_pluto.py)
+SETTINGS = HERE / "settings.json"
+LNB_DEFAULT = 9750.0           # MHz, the nominal oscillator of the usual QO-100 LNB
+BAND = (10490.5, 10499.5)      # the wideband transponder, downlink MHz
+
+
+def saved_lnb():
+    """The LNB's oscillator frequency as measured or typed (settings.json), else the nominal one."""
+    try:
+        return float(json.loads(SETTINGS.read_text(encoding="utf-8"))["lnb_mhz"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return LNB_DEFAULT
+
+
+LNB_MHZ = saved_lnb()          # downlink = frequency on the board + this
+TRANSPONDER = (BAND[0] - LNB_MHZ, BAND[1] - LNB_MHZ)   # where to look, MHz on the board
 # 12 million samples per second: wide enough that the beacon stays clear of the filter edge
-TUNE = {"rx_lo_frequency": 745_000_000, "sampling_frequency": 12_000_000,
+TUNE = {"rx_lo_frequency": round((sum(BAND) / 2 - LNB_MHZ) * 1000) * 1000, "sampling_frequency": 12_000_000,
         "rx_rf_bandwidth": 14_000_000}
-LNB_MHZ = 9750                 # downlink = frequency on the board + this
-TRANSPONDER = (740.5, 749.5)   # where to look, MHz on the board
 PLAYER_OPTIONS = {}            # extra settings for mpv (used by tests)
 TEXT = 17                      # size of the writing under the pictures: TEXT + 2 pixels
 LABEL = 14                     # size of the labels above the stations, pixels
+BEACON = (10491.5, 1500)       # downlink MHz, kS/s: what MANUAL shows first
 RATES = [33, 66, 125, 250, 333, 500, 1000, 1500, 2000]  # kS/s
 
 
@@ -437,12 +452,33 @@ class Stage(QWidget):
         self.arrange(self.screens)
 
 
+def link(address, words):
+    return f'<a href="{address}" style="color: #6eb4ff">{words}</a>'
+
+
+CREDITS = f"""
+<h3 align="center" style="color:#f5a623">Thanks</h3>
+<p align="center">TezukaTV stands on the work of these people.</p>
+<table align="center" cellpadding="4">
+<tr><td><b>Tezuka</b> firmware</td><td>F5OEO</td><td>{link("https://github.com/F5OEO/tezuka_fw", "github")}</td></tr>
+<tr><td><b>Maia SDR</b>, the spectrum</td><td>Daniel Est&eacute;vez, EA4GPZ</td><td>{link("https://github.com/maia-sdr/maia-sdr", "github")}</td></tr>
+<tr><td><b>OnAir</b>, the DATV receiver</td><td>Kristijonas Adomaitis<br>and the OnAir contributors</td><td>{link("https://github.com/adswill/OnAir-SDR", "github")}</td></tr>
+<tr><td><b>ot_sdr</b>, several stations at once</td><td>DH1RK</td><td>{link("https://github.com/DH1RK/ot-sdr-core", "github")}</td></tr>
+<tr><td><b>mpv</b>, the video player</td><td>the mpv developers<br>(Windows build: shinchiro)</td><td>{link("https://mpv.io", "mpv.io")}</td></tr>
+<tr><td><b>Also</b></td><td colspan="2">FFmpeg, libiio (Analog Devices), Python, Qt and PyQt,<br>pyqtgraph, NumPy, python-mpv</td></tr>
+</table>
+<p align="center">And thanks to BATC, AMSAT-DL and Es'hailSat for QO-100<br>and to everyone who transmits on it.</p>
+<p align="center">TezukaTV by HB9IIU, written with Claude
+<img src="{(HERE / "assets" / "claude.png").as_posix()}" width="22" height="22" style="vertical-align: middle"></p>
+<p align="center">{link("help", "&larr; back to the help")}</p>
+"""
+
 HELP = """
 <table cellpadding="4">
 <tr><td><b>AUTO / MANUAL</b></td><td>button top left, or key <b>A</b></td></tr>
 <tr><td><b>AUTO</b></td><td>a picture for every station on the air</td></tr>
 <tr><td><b>MANUAL</b></td><td>one big picture</td></tr>
-<tr><td>Click a station in the spectrum</td><td>MANUAL: watch it, click again to stop</td></tr>
+<tr><td>Click a station in the spectrum</td><td>MANUAL: watch it (starts with the beacon)</td></tr>
 <tr><td>Click a picture</td><td>AUTO: show it big in a window; click it again (or Esc) to close</td></tr>
 <tr><td>Point at a picture</td><td>hear it (the spectrum is silent)</td></tr>
 <tr><td>Mouse wheel on a picture</td><td>volume</td></tr>
@@ -507,9 +543,29 @@ class Popup(QDialog):
         self.deleteLater()
 
 
+class Waiting(QWidget):
+    """Fills the empty mosaic: the logo, and what is being waited for."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.text = QLabel()
+        self.text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.text.setStyleSheet("font-size: 20px; color: #9d958c; padding: 16px;")
+        layout = QVBoxLayout(self)
+        layout.addStretch()
+        layout.addWidget(banner())
+        layout.addWidget(self.text)
+        layout.addStretch()
+
+    def say(self, message):
+        lit = 1 + int(time.monotonic() / 0.4) % 3  # all three dots keep their place
+        self.text.setText(f'{message} {"." * lit}<span style="color: #171513">{"." * (3 - lit)}</span>')
+
+
 class Window(QWidget):
     MOST = 12        # pictures in the mosaic at most (channels 0..11; 13..15 look for names)
-    APPEAR = 3       # a station must be there this long to get a picture
+    APPEAR = 3       # a station must be there this long to get a picture ...
+    START = 10       # ... but in the first seconds after the start, 1 second is enough
     NEW = 6          # an orange frame for this long
 
     def __init__(self, board, receiver):
@@ -524,6 +580,7 @@ class Window(QWidget):
         self.tiles = []        # the screens of the mosaic, ordered by frequency
         self.hovered = None
         self.popup = None      # the station shown big, if any
+        self.started = time.monotonic()
         self.card = None       # the help window
         self.wanted_width = 1200   # as wide as the user made the window
         self.fitted = None         # the size fit() gave the window
@@ -569,6 +626,8 @@ class Window(QWidget):
         self.info.hide()
         self.stage = Stage()
         layout.addWidget(self.stage, 1)
+        self.waiting = Waiting(self.stage)
+        self.waiting.say("Tuning in")
         self.single = Screen(0, receiver, self.stage)  # manual mode
         self.single.sound(True)
         self.single.clicked.connect(self.picture_clicked)
@@ -581,7 +640,7 @@ class Window(QWidget):
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.button.move(8, 8)
-        self.button.clicked.connect(lambda: self.set_mode(not self.automatic))
+        self.button.clicked.connect(self.switch_mode)
         self.help = QPushButton("?", self.plot)
         self.help.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
                                 " border-radius: 13px; font-weight: bold; font-size: 15px; }")
@@ -596,7 +655,7 @@ class Window(QWidget):
         self.cpu_timer.timeout.connect(self.show_load)
         self.cpu_timer.start(1500)
         self.plot.installEventFilter(self)
-        QShortcut(QKeySequence("A"), self).activated.connect(lambda: self.set_mode(not self.automatic))
+        QShortcut(QKeySequence("A"), self).activated.connect(self.switch_mode)
         self.set_mode(True)  # start with the mosaic
         self.place_help()
 
@@ -621,6 +680,14 @@ class Window(QWidget):
             self.place_cpu()
         return super().eventFilter(widget, event)
 
+    def switch_mode(self):
+        """The button or the A key. MANUAL starts with the beacon, ignored or not."""
+        self.set_mode(not self.automatic)
+        if not self.automatic:
+            mhz, rate = BEACON
+            found = [float(x[0]) + LNB_MHZ for x in self.signals if abs(float(x[0]) + LNB_MHZ - mhz) < 0.3]
+            self.watch(found[0] if found else mhz, rate)
+
     def place_help(self):
         self.help.move(self.button.x() + self.button.width() + 8,
                        self.button.y() + (self.button.height() - self.help.height()) // 2)
@@ -632,12 +699,24 @@ class Window(QWidget):
         rows = [("Address", HOST),
                 ("Model", board.get("hw_model", "")),
                 ("Firmware", board.get("fw_version", "")),
-                ("Centre", f"{settings.get('rx_lo_frequency', 0) / 1e6 + LNB_MHZ:.3f} MHz (LNB {LNB_MHZ} MHz)"),
+                ("Centre", f"{settings.get('rx_lo_frequency', 0) / 1e6 + LNB_MHZ:.3f} MHz (LNB {LNB_MHZ:.4f} MHz)"),
                 ("Sample rate", f"{radio_now.sample_rate / 1e6:.1f} MS/s, {radio_now.sample_bits} bit"),
                 ("Gain", f"{settings.get('rx_gain', 0):.0f} dB ({settings.get('rx_gain_mode', '?')})"),
                 ("Samples lost", f"{radio_now.lost_samples}")]
         lines = "".join(f"<tr><td><b>{name}</b></td><td>{value}</td></tr>" for name, value in rows if value)
         return f'<h3 style="color:#f5a623">Board</h3><table cellpadding="4">{lines}</table>'
+
+    def show_settings(self):
+        self.settings_card = Settings(self)
+        self.settings_card.show()
+
+    def restart(self):
+        """Start afresh, so that the board is tuned with the new settings."""
+        self.close()
+        if getattr(only_copy, "lock", None):   # let the new copy run
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(only_copy.lock))
+        subprocess.Popen([sys.executable, *sys.argv])
+        QApplication.quit()
 
     def show_help(self):
         if self.card and self.card.isVisible():  # already open: just bring it to the front
@@ -647,8 +726,22 @@ class Window(QWidget):
         card = QDialog(self)
         card.setWindowTitle("TezukaTV - help")
         card.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 19px; }")
-        text = QLabel(HELP + self.about_the_board())
+        links = f'{link("settings", "Settings (LNB)")} &nbsp; &middot; &nbsp; {link("credits", "Credits and thanks")}'
+        front = HELP + self.about_the_board() + f'<p align="center">{links}</p>'
+        text = QLabel(front)
         text.setTextFormat(Qt.TextFormat.RichText)
+
+        def follow(address):
+            if address == "settings":
+                card.close()
+                self.show_settings()
+            elif address.startswith("http"):
+                QDesktopServices.openUrl(QUrl(address))
+            else:  # turn the card over
+                text.setText(CREDITS if address == "credits" else front)
+                card.adjustSize()
+
+        text.linkActivated.connect(follow)
         layout = QVBoxLayout(card)
         layout.addWidget(banner())
         layout.addWidget(text)
@@ -671,10 +764,13 @@ class Window(QWidget):
             self.single.stop()
             self.single.hide()
             self.stage.arrange([])
+            self.waiting.setGeometry(self.stage.rect())
+            self.waiting.show()
         else:
             for tile in self.tiles:
                 self.remove(tile)
             self.tiles = []
+            self.waiting.hide()
             self.stage.arrange([self.single])
         self.fit()
 
@@ -760,7 +856,7 @@ class Window(QWidget):
         for e in stations:
             if self.ignored.has(e["name"], e["mhz"]):
                 continue
-            if now - e["first"] < self.APPEAR or any(abs(t.station[0] - e["mhz"]) < 0.15 for t in self.tiles):
+            if now - e["first"] < (1 if now - self.started < self.START else self.APPEAR) or any(abs(t.station[0] - e["mhz"]) < 0.15 for t in self.tiles):
                 continue
             used = {t.number for t in self.tiles}
             free = [n for n in range(self.MOST) if n not in used]
@@ -789,6 +885,13 @@ class Window(QWidget):
                     tile.since = now  # for the orange "new" frame
             self.stage.arrange(shown)
             self.fit()
+
+        self.waiting.setVisible(not shown)
+        if not shown:
+            self.waiting.setGeometry(self.stage.rect())
+            count = len(self.tiles)
+            self.waiting.say(f"Tuning in {count} station{'s' if count > 1 else ''}" if count
+                             else "Waiting for a station")
 
     def mouse_is_here(self, window=None):
         """Is the mouse on this window, with nothing else in front of it at that spot?"""
@@ -833,9 +936,6 @@ class Window(QWidget):
         station = self.names.find(downlink, rate)
         name = station["name"] if station else ""
         self.ignored.toggle(name, downlink)
-        playing = self.single.station
-        if self.ignored.has(name, downlink) and playing and abs(playing[0] - downlink) < 0.15:
-            self.single.stop()
 
     def picture_unwanted(self, screen):
         if screen.station:
@@ -940,7 +1040,7 @@ class Window(QWidget):
         return None
 
     def clicked(self, event):
-        """Right button: ignore the station, or take it back. Left button (manual mode): watch it, or stop."""
+        """Right button: ignore the station, or take it back. Left button (manual mode): watch it."""
         downlink = self.plot.plotItem.vb.mapSceneToView(event.scenePos()).x()
         hit = self.station_at(downlink)
         if not hit:
@@ -952,9 +1052,7 @@ class Window(QWidget):
         if self.automatic:
             return
         playing = self.single.station
-        if playing and low + LNB_MHZ - 0.05 <= playing[0] <= high + LNB_MHZ + 0.05:
-            self.single.stop()
-        else:
+        if not (playing and low + LNB_MHZ - 0.05 <= playing[0] <= high + LNB_MHZ + 0.05):
             self.watch(float(centre) + LNB_MHZ, rate)
 
     def closeEvent(self, event):
@@ -977,17 +1075,30 @@ def banner(width=460):
     return label
 
 
+class StartCard(QDialog):
+    """The one small window of the start: the logo, and below it what is going on."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"TezukaTV - ver. {VERSION} - by HB9IIU")
+        self.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 20px; padding: 24px; }")
+        self.label = QLabel()
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout = QVBoxLayout(self)
+        layout.addWidget(banner())
+        layout.addWidget(self.label)
+        self.setMinimumWidth(480)
+
+
 def while_showing(text, job):
-    """Run job() in the background while a small window says what is going on. Closing the window quits."""
-    card = QDialog()
-    card.setWindowTitle(f"TezukaTV - ver. {VERSION} - by HB9IIU")
-    card.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 20px; padding: 24px; }")
-    label = QLabel(text)
-    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    layout = QVBoxLayout(card)
-    layout.addWidget(banner())
-    layout.addWidget(label)
-    card.setMinimumWidth(480)
+    """Run job() in the background while the start window says what is going on. Closing the window quits.
+
+    The window stays up afterwards, for the next step: close_start_card() takes it away.
+    """
+    if while_showing.card is None:
+        while_showing.card = StartCard()
+    card, label = while_showing.card, while_showing.card.label
+    label.setText(text)
     card.show()
     outcome = {}
 
@@ -1007,10 +1118,94 @@ def while_showing(text, job):
         label.setText(f'{text} {"." * lit}<span style="color: #171513">{"." * (3 - lit)}</span>')
         QApplication.processEvents()
         time.sleep(0.05)
-    card.hide()
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]
+
+
+class Settings(QDialog):
+    """The LNB's frequency: typed in, or measured with the beacon, whose true frequency is known."""
+    CHANNEL = 12       # a channel of its own for the measurement
+    PATIENCE = 12      # seconds to wait for the beacon
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("TezukaTV - settings")
+        self.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 19px; }"
+                           "QLineEdit { font-size: 19px; padding: 4px; }"
+                           "QPushButton { font-size: 18px; padding: 6px 18px; }")
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.addWidget(QLabel("LNB oscillator frequency (MHz):"))
+        self.value = QLineEdit(f"{LNB_MHZ:.4f}")
+        layout.addWidget(self.value)
+        self.measure_button = QPushButton("Measure with the beacon")
+        self.measure_button.clicked.connect(self.measure)
+        layout.addWidget(self.measure_button)
+        self.result = QLabel("Usual value: 9750. Each LNB is a little off.")
+        self.result.setWordWrap(True)
+        layout.addWidget(self.result)
+        row = QHBoxLayout()
+        row.addStretch()
+        for words, action in (("Save and restart", self.save), ("Cancel", self.reject)):
+            button = QPushButton(words)
+            button.setAutoDefault(False)
+            button.clicked.connect(action)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.setMinimumWidth(460)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.listen)
+        self.finished.connect(self.stop)
+
+    def measure(self):
+        near = [float(x[0]) + LNB_MHZ for x in self.main.signals
+                if x[3] >= 1000 and abs(float(x[0]) + LNB_MHZ - BEACON[0]) < 1.0]
+        if not near:
+            self.result.setText("The beacon is not in the spectrum. If the LNB is far off, "
+                                "type a rough value first, save, and measure again.")
+            return
+        self.guess = min(near, key=lambda mhz: abs(mhz - BEACON[0]))
+        self.offsets, self.start = [], time.monotonic()
+        self.main.receiver.watch(self.CHANNEL, self.guess * 1e6, BEACON[1] * 1000)
+        self.measure_button.setEnabled(False)
+        self.result.setText("Listening to the beacon...")
+        self.timer.start(300)
+
+    def listen(self):
+        status = self.main.receiver.channel(self.CHANNEL)
+        if status.state == 2:
+            self.offsets.append(status.carrier_offset_hz)
+        late = time.monotonic() - self.start > self.PATIENCE
+        if len(self.offsets) < 8 and not late:
+            return
+        self.stop()
+        if not self.offsets:
+            self.result.setText("The beacon did not lock. Try again in a moment.")
+            return
+        where = self.guess + float(np.median(self.offsets)) / 1e6   # where the beacon appears to be
+        new = LNB_MHZ - (where - BEACON[0])
+        self.value.setText(f"{new:.4f}")
+        self.result.setText(f"The beacon appears {(where - BEACON[0]) * 1000:+.1f} kHz off. "
+                            "Press \"Save and restart\" to use the new value.")
+
+    def stop(self):
+        self.timer.stop()
+        self.measure_button.setEnabled(True)
+        self.main.receiver.stop_watching(self.CHANNEL)
+
+    def save(self):
+        try:
+            value = float(self.value.text().replace(",", "."))
+        except ValueError:
+            value = 0
+        if not 8000 <= value <= 10400:
+            self.result.setText("Please give a frequency between 8000 and 10400 MHz.")
+            return
+        SETTINGS.write_text(json.dumps({"lnb_mhz": round(value, 4)}), encoding="utf-8")
+        self.stop()
+        self.main.restart()
 
 
 def only_copy():
@@ -1019,8 +1214,17 @@ def only_copy():
     Windows keeps the named lock until the program that made it ends, however it ends.
     """
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
     only_copy.lock = kernel.CreateMutexW(None, False, "HB9IIU.TezukaTV.running")
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+while_showing.card = None
+
+
+def close_start_card():
+    if while_showing.card:
+        while_showing.card.hide()
 
 
 class NoBoard(QDialog):
@@ -1067,6 +1271,7 @@ class NoBoard(QDialog):
 
         self.hide()
         host = while_showing("Looking for a board with Tezuka firmware", look)
+        close_start_card()
         if host:
             self.host = host
             self.accept()
@@ -1094,6 +1299,7 @@ if __name__ == "__main__":
                 break
             except Exception as error:
                 problem = f"The board at {HOST} could not be opened: {error}"
+        close_start_card()
         box = NoBoard(problem)
         if not box.exec():
             sys.exit()
@@ -1101,4 +1307,5 @@ if __name__ == "__main__":
     app.setQuitOnLastWindowClosed(True)
     window = Window(Board(), receiver)
     window.show()
+    close_start_card()  # only now: no moment without a window
     sys.exit(app.exec())

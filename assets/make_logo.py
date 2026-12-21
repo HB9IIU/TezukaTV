@@ -67,3 +67,7 @@ painter.drawText(398, 300, "QO-100 wideband DATV  ·  by HB9IIU")
 painter.end()
 banner.save(str(HERE / "banner.png"))
 print("RESULT ok")
+
+# the small star next to "Claude" in the credits
+logo = QSvgRenderer(str(HERE / "claude.svg"))
+draw(64).save(str(HERE / "claude.png"))
