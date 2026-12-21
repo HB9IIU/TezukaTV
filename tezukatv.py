@@ -1,0 +1,789 @@
+"""TezukaTV: the QO-100 spectrum in a window, with two modes (button top left, or the A key).
+
+MANUAL     click a station in the spectrum to watch it, click it again to stop
+AUTO       every station on the air gets a picture; sound only while pointing at one, a click shows one big
+Right-click a picture or a station in the spectrum to ignore it, right-click it again to bring it back.
+
+python tezukatv.py             tunes the board, then shows the window
+python tezukatv.py --no-tune   leaves the radio as it is
+"""
+import ctypes
+from ctypes import wintypes
+import json
+import math
+import os
+import sys
+import threading
+import time
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# the video player (mpv) comes from this project's own folder
+os.environ["PATH"] = str(HERE / "vendor" / "mpv") + os.pathsep + os.environ["PATH"]
+
+import numpy as np
+import mpv
+import pyqtgraph as pg
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QCursor, QKeySequence, QShortcut
+from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
+from websockets.sync.client import connect
+
+import live
+
+HOST = "192.168.0.41"
+# 12 million samples per second: wide enough that the beacon stays clear of the filter edge
+TUNE = {"rx_lo_frequency": 745_000_000, "sampling_frequency": 12_000_000,
+        "rx_rf_bandwidth": 14_000_000}
+LNB_MHZ = 9750                 # downlink = frequency on the board + this
+TRANSPONDER = (740.5, 749.5)   # where to look, MHz on the board
+PLAYER_OPTIONS = {}            # extra settings for mpv (used by tests)
+RATES = [33, 66, 125, 250, 333, 500, 1000, 1500, 2000]  # kS/s
+
+
+def radio(changes=None):
+    request = urllib.request.Request(
+        f"http://{HOST}/api/ad9361",
+        data=json.dumps(changes).encode() if changes else None,
+        headers={"Content-Type": "application/json"},
+        method="PATCH" if changes else "GET")
+    with urllib.request.urlopen(request, timeout=8) as reply:
+        return json.load(reply)
+
+
+class Board:
+    """Collects spectrum frames and radio settings in the background."""
+
+    def __init__(self):
+        self.frames = deque(maxlen=5)
+        self.settings = None
+        self.error = ""
+        for job in (self.read_frames, self.read_settings):
+            threading.Thread(target=job, daemon=True).start()
+
+    def read_frames(self):
+        while True:
+            try:
+                with connect(f"ws://{HOST}/waterfall", max_size=None) as ws:
+                    for data in ws:
+                        self.frames.append(np.frombuffer(data, dtype="<f4")[1:])
+                        self.error = ""
+            except Exception as problem:  # board off or network gone: try again
+                self.error = str(problem)
+                time.sleep(2)
+
+    def read_settings(self):
+        while True:
+            try:
+                self.settings = radio()
+            except Exception as problem:
+                self.error = str(problem)
+            time.sleep(1)
+
+    def spectrum(self):
+        """(MHz, dB) of the last frames, corrected if cal.npz fits, or None."""
+        if not self.frames or self.settings is None:
+            return None
+        s = self.settings
+        db = 10 * np.log10(np.maximum(np.mean(list(self.frames), axis=0), 1e-9))
+        try:
+            cal = np.load(HERE / "cal.npz")
+            if cal["span"] == s["sampling_frequency"] and cal["filter"] == s["rx_rf_bandwidth"]:
+                db = db - cal["shape"]
+        except FileNotFoundError:
+            pass
+        span = s["sampling_frequency"] / 1e6
+        mhz = s["rx_lo_frequency"] / 1e6 + (np.arange(len(db)) - len(db) / 2) * span / len(db)
+        return mhz, db
+
+
+def noise_floor(mhz, db):
+    """A straight line through the transponder's noise, as a value for every bin.
+
+    Fit, throw away what sticks out above the line (stations, needles), fit again.
+    """
+    inside = (mhz > TRANSPONDER[0] + 0.3) & (mhz < TRANSPONDER[1] - 0.2)
+    if not inside.any():
+        return np.full(len(db), np.median(db))
+    x, y = mhz[inside], db[inside]
+    keep = y <= np.percentile(y, 40)  # first guess: the lower part
+    for _ in range(6):
+        slope, offset = np.polyfit(x[keep], y[keep], 1)
+        keep = np.abs(y - (slope * x + offset)) < 0.8
+        if keep.sum() < 50:
+            break
+    return slope * mhz + offset
+
+
+def find_signals(mhz, db):
+    """(centre MHz, low MHz, high MHz, symbol rate, top dB) for each station."""
+    inside = (mhz > TRANSPONDER[0]) & (mhz < TRANSPONDER[1])
+    if not inside.any():
+        return []
+    shelf = noise_floor(mhz, db)  # the transponder's own noise, may slope
+    blocks = []
+    for n in np.flatnonzero(inside & (db > shelf + 2.5)):
+        if blocks and n - blocks[-1][1] <= 3:
+            blocks[-1][1] = n
+        else:
+            blocks.append([n, n])
+    power = 10 ** (db / 10) - 10 ** (shelf / 10)
+    found = []
+    for first, last in blocks:
+        if (last - first) * (mhz[1] - mhz[0]) < 0.025:  # a needle, not DATV
+            continue
+        top = np.percentile(power[first:last + 1], 75)
+        strong = first + np.flatnonzero(power[first:last + 1] > top / 2)
+        low, high = mhz[strong[0]], mhz[strong[-1]]
+        rate = min(RATES, key=lambda r: abs(np.log(max((high - low) * 1000, 1) / r)))
+        found.append(((low + high) / 2, low, high, rate, db[first:last + 1].max()))
+    return found
+
+
+def open_receiver(tune):
+    """Point the radio at the transponder and keep receiving it, all of it."""
+    s = radio()
+    if tune:
+        live.prepare_board(HOST)
+        s = dict(s, **TUNE)
+    receiver = live.Receiver(HOST, s["sampling_frequency"], s["rx_lo_frequency"] + LNB_MHZ * 1e6, LNB_MHZ * 1e6)
+    if tune:
+        radio({"rx_rf_bandwidth": TUNE["rx_rf_bandwidth"]})  # a little wider than the receiver sets it
+        live.filter_off(HOST)
+    return receiver
+
+
+class Names:
+    """Finds out who is on the air: hidden channels of the receiver visit the stations that have no name yet.
+
+    They need no video player: the receiver reads the station's name (the callsign) from the stream itself.
+    """
+    CHANNELS = (13, 14, 15)  # the hidden ones: up to 3 at once, far from those with a picture
+    PATIENCE = 12    # seconds to wait for a name
+    AGAIN = 60       # try a station without a name again after this long ...
+    TRIES = 3        # ... and after this many failures only every CHECK seconds
+    CHECK = 300      # look at a named station again: somebody else may be there now
+
+    def __init__(self, receiver):
+        self.receiver = receiver
+        self.known = []    # one dict for each station: mhz, rate, name, seen, next visit
+        self.visits = {}   # hidden channel -> (station being visited, since when)
+
+    def find(self, mhz, rate):
+        return next((e for e in self.known if abs(e["mhz"] - mhz) < 0.15 and e["rate"] == rate), None)
+
+    def entry(self, mhz, rate):
+        """Like find(), but adds the station if it is new."""
+        found = self.find(mhz, rate)
+        if found:
+            return found
+        e = {"mhz": mhz, "rate": rate, "name": "", "fails": 0, "first": time.monotonic(), "seen": 0.0, "next": 0.0}
+        self.known.append(e)
+        return e
+
+    def update(self, stations, screens):
+        """stations: (downlink MHz, kS/s) now in the spectrum. Call often."""
+        now = time.monotonic()
+        here = [self.entry(mhz, rate) for mhz, rate in stations]
+        for e in here:
+            e["seen"] = now
+        self.known = [e for e in self.known if now - e["seen"] < 10]  # off the air: forget
+        for screen in screens:  # a station with a picture already tells its name
+            if screen.station:
+                name = self.receiver.channel(screen.number).service.decode(errors="replace").strip()
+                e = self.find(*screen.station)
+                if name and e:
+                    e.update(name=name, fails=0, next=now + self.CHECK)
+        for channel, (station, since) in list(self.visits.items()):
+            name = self.receiver.channel(channel).service.decode(errors="replace").strip()
+            if name:
+                station.update(name=name, fails=0, next=now + self.CHECK)
+            elif now - since < self.PATIENCE and station in self.known:
+                continue  # still waiting
+            else:
+                self.failed(station, now)
+            self.receiver.stop_watching(channel)  # done: costs nothing until needed again
+            del self.visits[channel]
+        visited = [station for station, _ in self.visits.values()]
+        visited += [self.find(*screen.station) for screen in screens if screen.station]
+        due = sorted((e for e in here if e["next"] <= now and e not in visited), key=lambda e: e["next"])
+        for channel in self.CHANNELS:
+            if channel in self.visits or not due:
+                continue
+            station = due.pop(0)
+            try:
+                self.receiver.watch(channel, station["mhz"] * 1e6, station["rate"] * 1000)
+                self.visits[channel] = (station, now)
+            except RuntimeError:
+                self.failed(station, now)
+
+    def failed(self, station, now):
+        station["fails"] += 1
+        station["next"] = now + (self.AGAIN if station["fails"] < self.TRIES else self.CHECK)
+
+    def searching(self, station):
+        return any(station is visited for visited, _ in self.visits.values())
+
+
+class Ignored:
+    """The stations not wanted, remembered in ignored.json: by callsign, or by frequency while there is none."""
+    FILE = HERE / "ignored.json"
+
+    def __init__(self):
+        try:
+            saved = json.loads(self.FILE.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            saved = {}
+        self.names = set(saved.get("callsigns", []))
+        self.spots = list(saved.get("frequencies", []))  # downlink MHz
+
+    def has(self, name, mhz):
+        return name in self.names or any(abs(mhz - spot) < 0.15 for spot in self.spots)
+
+    def toggle(self, name, mhz):
+        if self.has(name, mhz):
+            self.names.discard(name)
+            self.spots = [spot for spot in self.spots if abs(mhz - spot) >= 0.15]
+        elif name:
+            self.names.add(name)
+        else:
+            self.spots.append(round(mhz, 2))
+        self.FILE.write_text(json.dumps({"callsigns": sorted(self.names), "frequencies": self.spots}, indent=1),
+                             encoding="utf-8")
+
+
+class Screen(QFrame):
+    """One video picture with its caption underneath. It shows channel `number` of the receiver."""
+    clicked = pyqtSignal(object)  # the picture or its caption was clicked
+    unwanted = pyqtSignal(object)  # ... with the right button
+    wheel = pyqtSignal(int)       # the mouse wheel was turned over it: +1 or -1
+    CAPTION = 24                  # height of the caption
+    volume = 80                   # per cent, the same for all pictures
+
+    def __init__(self, number, receiver, parent):
+        super().__init__(parent)
+        self.number, self.receiver = number, receiver
+        self.serial = 0  # goes up with every start and stop, so an old video stream knows it is over
+        self.station = None  # (downlink MHz, kS/s) of what it shows
+        self.since = 0.0
+        self.player = None
+        self.message = ""  # what mpv is writing over the picture
+        self.volume_until = 0.0    # the volume is written on the picture until then
+        self.wheel.connect(self.turn)
+        self.muted = True
+        self.picture = QWidget(self)
+        self.picture.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.picture.setStyleSheet("background: black;")
+        self.text = QLabel(self)
+        self.text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.text.setStyleSheet("font-size: 14px; color: #dddddd; border: none;")
+        self.border("")
+
+    def border(self, colour):
+        style = f"Screen {{ background: #171513; border: 2px solid {colour or '#171513'}; }}"
+        if style != self.styleSheet():
+            self.setStyleSheet(style)
+
+    def resizeEvent(self, event):
+        width, height = self.width() - 4, self.height() - 4
+        self.picture.setGeometry(2, 2, width, max(height - self.CAPTION, 1))
+        self.text.setGeometry(2, 2 + height - self.CAPTION, width, self.CAPTION)
+
+    def mousePressEvent(self, event):
+        (self.unwanted if event.button() == Qt.MouseButton.RightButton else self.clicked).emit(self)
+
+    def start_player(self):
+        """mpv draws into the black area of this screen. Made when first needed, the window exists by then."""
+        options = dict(wid=str(int(self.picture.winId())), osc=False, input_default_bindings=False,
+                       input_cursor=False, idle=True, force_window="immediate",
+                       osd_align_x="center", osd_align_y="center", osd_font_size=50, hwdec="auto-safe", mute=self.muted,
+                       demuxer_lavf_format="mpegts", demuxer_lavf_analyzeduration=2, cache=True)
+        options.update(PLAYER_OPTIONS)
+        player = mpv.MPV(**options)
+        # mpv's window would keep the mouse to itself. Switched off for input, Windows hands clicks and the
+        # wheel to our own widgets underneath; the picture is not affected.
+        ctypes.windll.user32.EnableWindow(int(self.picture.winId()), False)
+
+        # mpv asks for the video itself, straight from the receiver: nothing can get lost on the way
+        @player.python_stream("receiver")
+        def stream():
+            serial = self.serial
+            buffer = ctypes.create_string_buffer(188 * 2000)
+            while serial == self.serial:
+                data = self.receiver.read(self.number, buffer)
+                if data:
+                    yield data
+
+        return player
+
+    def wheelEvent(self, event):
+        if event.angleDelta().y():
+            self.turn(1 if event.angleDelta().y() > 0 else -1)
+
+    def turn(self, step):
+        if self.station:
+            Screen.volume = min(100, max(0, Screen.volume + 5 * step))
+            self.player.volume = Screen.volume
+            self.volume_until = time.monotonic() + 1.5
+            self.show_status()
+
+    def play(self, downlink, rate):
+        self.stop()
+        if self.player is None:
+            self.player = self.start_player()
+        self.receiver.watch(self.number, downlink * 1e6, rate * 1000)
+        self.station, self.since = (downlink, rate), time.monotonic()
+        self.serial += 1
+        self.player.volume = Screen.volume
+        self.player.play("python://receiver")
+
+    def sound(self, on):
+        if self.muted == (not on):
+            return
+        self.muted = not on
+        if self.player:
+            self.player.volume = Screen.volume
+            self.player.mute = self.muted
+
+    def stop(self):
+        if self.station:
+            self.serial += 1  # first: mpv may be waiting for data
+            self.player.command("stop")
+            self.receiver.stop_watching(self.number)
+            self.station = None
+        self.write("")
+        self.text.clear()
+
+    def close_player(self):
+        self.stop()
+        if self.player:
+            self.player.terminate()
+            self.player = None
+            self.message = ""
+
+    def show_status(self, known=""):
+        """`known`: the name found earlier, used while this stream has not told it (yet)."""
+        if self.station:
+            channel = self.receiver.channel(self.number)
+            name = channel.service.decode(errors="replace").strip() or known
+            wait = "" if channel.state == 2 else "   searching..."
+            self.text.setText(f"{name}   SR{self.station[1]}{wait}".strip())
+            message = ""
+            if not self.player.video_params:  # nothing to see yet: say why
+                message = "decoding, waiting for the picture" if channel.state == 2 else "looking for the signal"
+                message += " " + "." * (1 + int(time.monotonic() / 0.4) % 3)
+            if time.monotonic() < self.volume_until:
+                message = f"volume {Screen.volume} %"
+            self.write(message)
+
+    def write(self, message):
+        """Text in the middle of the picture, "" to take it away."""
+        if self.player and message != self.message:
+            self.message = message
+            self.player.osd_msg1 = message
+
+
+def grid(count, width, height):
+    """(columns, rows) that give the biggest 16:9 pictures for `count` of them."""
+    def size(columns):
+        rows = math.ceil(count / columns)
+        return min(width / columns / 16, (height / rows - Screen.CAPTION) / 9)
+    columns = max(range(1, count + 1), key=size)
+    return columns, math.ceil(count / columns)
+
+
+class Stage(QWidget):
+    """The area under the spectrum. It places its screens itself (they are never taken out and put back)."""
+
+    def __init__(self):
+        super().__init__()
+        self.screens = []
+
+    def arrange(self, screens):
+        self.screens = screens
+        if not screens:
+            return
+        columns, rows = grid(len(screens), self.width(), self.height())
+        width, height = self.width() // columns, self.height() // rows
+        for index, screen in enumerate(screens):
+            row, column = divmod(index, columns)
+            in_row = min(columns, len(screens) - row * columns)
+            left = (self.width() - in_row * width) // 2  # a last row that is not full sits in the middle
+            screen.setGeometry(left + column * width, row * height, width, height)
+            screen.show()
+
+    def resizeEvent(self, event):
+        self.arrange(self.screens)
+
+
+class Window(QWidget):
+    MOST = 12        # pictures in the mosaic at most (channels 0..11; 13..15 look for names)
+    APPEAR = 3       # a station must be there this long to get a picture
+    NEW = 6          # an orange frame for this long
+
+    def __init__(self, board, receiver):
+        super().__init__()
+        self.board = board
+        self.receiver = receiver
+        self.names = Names(receiver)
+        self.signals = []
+        self.automatic = False
+        self.ignored = Ignored()
+        self.greys = []        # what greys out the ignored stations
+        self.tiles = []        # the screens of the mosaic, ordered by frequency
+        self.hovered = None
+        self.wanted_width = 1200   # as wide as the user made the window
+        self.fitted = None         # the size fit() gave the window
+        self.settle = QTimer(self)  # fits the window once the user has stopped dragging it
+        self.settle.setSingleShot(True)
+        self.settle.timeout.connect(self.fit)
+        self.setWindowTitle("TezukaTV - QO-100 wideband")
+        self.resize(1200, 860)
+        self.setStyleSheet("Window { background: #171513; }")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.plot = pg.PlotWidget(background="#171513")
+        self.plot.hideAxis("left")
+        self.plot.hideButtons()  # the small "A" in the corner
+        self.plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self.plot.getAxis("bottom").setTickSpacing(major=1, minor=1)
+        self.plot.showGrid(x=True, y=False, alpha=0.25)
+        self.plot.getAxis("bottom").setStyle(showValues=False)  # grid lines only, no numbers
+        self.plot.getAxis("bottom").setHeight(0)
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.setMenuEnabled(False)  # the right button is for ignoring
+        self.plot.setXRange(TRANSPONDER[0] - 0.3 + LNB_MHZ, TRANSPONDER[1] + 0.3 + LNB_MHZ, padding=0)
+        self.fill = self.plot.plot(pen=None, fillLevel=0, brush=(80, 160, 255, 65))
+        self.curve = self.plot.plot(pen=pg.mkPen("#6eb4ff", width=1.3), connect="finite")
+        self.bars = self.plot.plot(pen=pg.mkPen("#f5a623", width=6), connect="pairs")
+        self.noise_line = self.plot.plot(pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine))
+        self.floor, self.top = None, None  # height of the picture, changed only gently
+        # the station being watched (or pointed at) is painted orange
+        self.marker = self.plot.plot(pen=pg.mkPen("#f5a623", width=1.5), fillLevel=0, brush=(245, 166, 35, 150))
+        self.marker.hide()
+        self.labels = []
+        self.plot.scene().sigMouseClicked.connect(self.clicked)
+
+        self.info = QLabel()  # only shown when something is wrong
+        self.info.setStyleSheet("font-size: 18px; padding: 6px; color: #f5a623;")
+        self.info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.addWidget(self.plot)
+        layout.addWidget(self.info)
+        self.info.hide()
+        self.stage = Stage()
+        layout.addWidget(self.stage, 1)
+        self.single = Screen(0, receiver, self.stage)  # manual mode
+        self.single.sound(True)
+        self.single.clicked.connect(self.picture_clicked)
+        self.single.unwanted.connect(self.picture_unwanted)
+
+        # the only button: what the app is doing now; click it (or press A) to change
+        self.button = QPushButton("MANUAL", self.plot)
+        self.button.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
+                                  " border-radius: 4px; padding: 3px 12px; font-weight: bold; }")
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.button.move(8, 8)
+        self.button.clicked.connect(lambda: self.set_mode(not self.automatic))
+        QShortcut(QKeySequence("A"), self).activated.connect(lambda: self.set_mode(not self.automatic))
+        self.set_mode(False)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.redraw)
+        self.timer.start(300)
+        self.ears = QTimer(self)  # which picture may be heard: asked often, so it feels immediate
+        self.ears.timeout.connect(self.follow_mouse)
+        self.ears.start(150)
+
+    # ------------------------------------------------------------------ the two modes
+
+    def set_mode(self, automatic):
+        self.automatic = automatic
+        self.button.setText("AUTO" if automatic else "MANUAL")
+        self.button.adjustSize()
+        self.marker.hide()
+        self.hovered = None
+        if automatic:
+            self.single.stop()
+            self.single.hide()
+            self.stage.arrange([])
+        else:
+            for tile in self.tiles:
+                self.remove(tile)
+            self.tiles = []
+            self.stage.arrange([self.single])
+        self.fit()
+
+    # ------------------------------------------------------------------ the window fits the pictures
+
+    def room(self):
+        """The height a window may have on this screen."""
+        border = self.frameGeometry().height() - self.height()
+        return self.screen().availableGeometry().height() - max(border, 32)
+
+    def fit(self):
+        """Give the window the shape that leaves no empty bands around the pictures."""
+        if QApplication.mouseButtons() or (self.isVisible() and ctypes.windll.user32.GetAsyncKeyState(1) & 0x8000):
+            self.settle.start(300)  # still being dragged
+            return
+        spectrum = 200 if self.automatic else 330
+        count = len(self.tiles) if self.automatic else 1
+        self.plot.setFixedHeight(spectrum)
+        if not count:
+            return
+        columns = math.ceil(math.sqrt(count))
+        rows = math.ceil(count / columns)
+        edge = 2 * 6                        # margin around everything
+        above = spectrum + edge + 6         # ... and the gap under the spectrum
+
+        def stage_height(width):
+            return rows * (round((width // columns - 4) * 9 / 16) + 4 + Screen.CAPTION)
+
+        def stage_width(height):
+            return columns * (round((height // rows - 4 - Screen.CAPTION) * 16 / 9) + 4)
+
+        if self.isMaximized() or self.isFullScreen():  # the size is given: the spectrum takes what is left over
+            spare = self.height() - above - stage_height(self.width() - edge)
+            self.plot.setFixedHeight(spectrum + max(0, spare))
+            return
+        width = self.wanted_width - edge
+        if above + stage_height(width) > self.room():  # too tall for the screen: narrower instead
+            width = stage_width(self.room() - above)
+        self.fitted = QSize(width + edge, above + stage_height(width))
+        self.resize(self.fitted)
+        if self.isVisible():  # it grew past the bottom of the screen: move it up
+            area = self.screen().availableGeometry()
+            over = self.frameGeometry().top() + self.fitted.height() + 32 - area.bottom()
+            if over > 0:
+                self.move(self.x(), max(area.top(), self.y() - over))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "stage") or event.size() == self.fitted:
+            return
+        old = self.fitted
+        if old and event.size().width() == old.width() and not self.isMaximized():
+            # only the height was dragged: take the width that goes with it
+            count = len(self.tiles) if self.automatic else 1
+            rows = math.ceil(count / math.ceil(math.sqrt(count))) if count else 1
+            stage = event.size().height() - (200 if self.automatic else 330) - 18
+            self.wanted_width = max(600, round((stage / rows - 4 - Screen.CAPTION) * 16 / 9 + 4)
+                                    * math.ceil(math.sqrt(max(count, 1))) + 12)
+        elif not self.isMaximized():
+            self.wanted_width = event.size().width()
+        self.settle.start(300)
+
+    def remove(self, tile):
+        tile.close_player()
+        tile.hide()
+        tile.deleteLater()
+
+    def update_mosaic(self):
+        """One picture for every station on the air."""
+        now = time.monotonic()
+        stations = self.names.known  # includes those only gone for a few seconds: no flicker
+        changed = False
+        for tile in list(self.tiles):
+            if not any(abs(e["mhz"] - tile.station[0]) < 0.15 and e["rate"] == tile.station[1]
+                       and not self.ignored.has(e["name"], e["mhz"]) for e in stations):
+                self.remove(tile)
+                self.tiles.remove(tile)
+                changed = True
+        for e in stations:
+            if self.ignored.has(e["name"], e["mhz"]):
+                continue
+            if now - e["first"] < self.APPEAR or any(abs(t.station[0] - e["mhz"]) < 0.15 for t in self.tiles):
+                continue
+            used = {t.number for t in self.tiles}
+            free = [n for n in range(self.MOST) if n not in used]
+            if not free:
+                break
+            tile = Screen(free[0], self.receiver, self.stage)
+            tile.show()
+            try:
+                tile.play(e["mhz"], e["rate"])
+            except RuntimeError as problem:
+                self.remove(tile)
+                self.complain(str(problem))
+                continue
+            tile.clicked.connect(self.picture_clicked)
+            tile.unwanted.connect(self.picture_unwanted)
+            self.tiles.append(tile)
+            changed = True
+        if changed:
+            self.tiles.sort(key=lambda t: t.station[0])
+            self.stage.arrange(self.tiles)
+            self.fit()
+
+    def mouse_is_here(self):
+        """Is the mouse on this window, with nothing else in front of it at that spot?"""
+        user32 = ctypes.windll.user32
+        point = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(point))
+        under = user32.WindowFromPoint(point)
+        return bool(under) and user32.GetAncestor(under, 2) == int(self.winId())  # 2: the top window of it
+
+    def follow_mouse(self):
+        """Sound only while the mouse is here: in MANUAL anywhere on the window, in AUTO on a picture."""
+        here = self.mouse_is_here()
+        if not self.automatic:
+            self.single.sound(here)
+            return
+        over = [t for t in self.tiles if here and t.rect().contains(t.mapFromGlobal(QCursor.pos()))]
+        self.hovered = over[0] if over else None
+        for tile in self.tiles:
+            tile.sound(tile is self.hovered)
+        now = time.monotonic()
+        for tile in self.tiles:
+            tile.border("#f5a623" if now - tile.since < self.NEW else "#ffffff" if tile is self.hovered else "")
+
+    def picture_clicked(self, screen):
+        """A click on a picture of the mosaic: show this one big."""
+        if self.automatic and screen.station:
+            downlink, rate = screen.station
+            self.set_mode(False)
+            self.watch(downlink, rate)
+
+    def ignore(self, downlink, rate):
+        station = self.names.find(downlink, rate)
+        name = station["name"] if station else ""
+        self.ignored.toggle(name, downlink)
+        playing = self.single.station
+        if self.ignored.has(name, downlink) and playing and abs(playing[0] - downlink) < 0.15:
+            self.single.stop()
+
+    def picture_unwanted(self, screen):
+        if screen.station:
+            self.ignore(*screen.station)
+
+    def watch(self, downlink, rate):
+        try:
+            self.single.play(downlink, rate)
+        except RuntimeError as problem:
+            self.complain(str(problem))
+
+    # ------------------------------------------------------------------ the spectrum
+
+    def redraw(self):
+        data = self.board.spectrum()
+        if data is None:
+            if self.board.error:
+                self.complain(f"No data from the board: {self.board.error}")
+            return
+        self.info.hide()
+        mhz, db = data
+        # flatten: remove the slope of the noise, keep its height at mid-transponder
+        line = noise_floor(mhz, db)
+        db = db - (line - np.interp(sum(TRANSPONDER) / 2, mhz, line))
+        inside = (mhz > TRANSPONDER[0] - 0.3) & (mhz < TRANSPONDER[1] + 0.3)
+        if not inside.any():
+            return
+        # bottom of the picture: just under the noise (make 1.3 bigger to lift the noise)
+        floor = float(np.interp(sum(TRANSPONDER) / 2, mhz, noise_floor(mhz, db))) - 1.3
+        top = max(float(db[inside].max()) + (6 if self.automatic else 4), floor + 16)
+        if self.floor is None:
+            self.floor, self.top = floor, top
+        self.floor += 0.2 * (floor - self.floor)  # glide, do not jump
+        self.top += 0.2 * (top - self.top)
+        # everything below the strip is cut off: a plain band, no ragged edges
+        strip = self.floor + 0.8
+        self.fill.setFillLevel(self.floor)
+        self.fill.setData(mhz[inside] + LNB_MHZ, np.maximum(db[inside], strip))
+        self.curve.setData(mhz[inside] + LNB_MHZ, np.where(db[inside] > strip, db[inside], np.nan))
+        self.plot.setYRange(self.floor, self.top, padding=0)
+        span = (mhz > TRANSPONDER[0]) & (mhz < TRANSPONDER[1])
+        self.noise_line.setData(mhz[span] + LNB_MHZ, noise_floor(mhz, db)[span])
+        self.signals = find_signals(mhz, db)
+        while self.labels:
+            self.plot.removeItem(self.labels.pop())
+        while self.greys:
+            self.plot.removeItem(self.greys.pop())
+        self.names.update([(float(x[0]) + LNB_MHZ, x[3]) for x in self.signals],
+                          self.tiles if self.automatic else [self.single])
+        for centre, low, high, rate, top in self.signals:
+            station = self.names.entry(float(centre) + LNB_MHZ, rate)
+            name = station["name"]
+            if not name and self.names.searching(station):
+                name = "." * (1 + int(time.monotonic() / 0.4) % 3)  # a hidden channel is looking
+            elif not name and station["fails"]:
+                name = "???"  # looked, no answer
+            lines = f"{name}<br>SR{rate}" if name else f"SR{rate}"
+            colour = "white"
+            if self.ignored.has(station["name"], float(centre) + LNB_MHZ):
+                colour = "#777777"
+                part = (mhz > low - 0.1) & (mhz < high + 0.1)
+                grey = self.plot.plot(mhz[part] + LNB_MHZ, np.maximum(db[part], strip), fillLevel=self.floor,
+                                      pen=pg.mkPen("#777777", width=1.5), brush=(60, 58, 56, 255))
+                self.greys.append(grey)
+            label = pg.TextItem(anchor=(0.5, 1), color="w")
+            label.setHtml(f'<div style="text-align: center; color: {colour};">{lines}</div>')
+            label.setTextWidth(100)  # a fixed width, so the lines can be centred in it
+            label.setPos(float(centre) + LNB_MHZ, float(top))
+            self.plot.addItem(label)
+            self.labels.append(label)
+        ends = [float(v) + LNB_MHZ for _, low, high, _, _ in self.signals for v in (low, high)]
+        self.bars.setData(ends, [self.floor + 0.35] * len(ends))
+
+        if self.automatic:
+            self.update_mosaic()
+        shown = self.hovered if self.automatic else self.single
+        hit = self.station_at(shown.station[0]) if shown and shown.station else None
+        if hit:
+            part = (mhz > hit[1] - 0.1) & (mhz < hit[2] + 0.1)
+            self.marker.setFillLevel(self.floor)
+            self.marker.setData(mhz[part] + LNB_MHZ, np.maximum(db[part], strip))
+        self.marker.setVisible(bool(hit))
+        for screen in (self.tiles if self.automatic else [self.single]):
+            station = self.names.find(*screen.station) if screen.station else None
+            screen.show_status(station["name"] if station else "")
+
+    def complain(self, text):
+        self.info.setText(text)
+        self.info.show()
+
+    def station_at(self, downlink):
+        for centre, low, high, rate, _ in self.signals:
+            if low + LNB_MHZ - 0.05 <= downlink <= high + LNB_MHZ + 0.05:
+                return centre, low, high, rate
+        return None
+
+    def clicked(self, event):
+        """Right button: ignore the station, or take it back. Left button (manual mode): watch it, or stop."""
+        downlink = self.plot.plotItem.vb.mapSceneToView(event.scenePos()).x()
+        hit = self.station_at(downlink)
+        if not hit:
+            return
+        centre, low, high, rate = hit
+        if event.button() == Qt.MouseButton.RightButton:
+            self.ignore(float(centre) + LNB_MHZ, rate)
+            return
+        if self.automatic:
+            return
+        playing = self.single.station
+        if playing and low + LNB_MHZ - 0.05 <= playing[0] <= high + LNB_MHZ + 0.05:
+            self.single.stop()
+        else:
+            self.watch(float(centre) + LNB_MHZ, rate)
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        self.ears.stop()
+        self.set_mode(False)
+        self.single.close_player()
+        self.receiver.close()
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    try:
+        receiver = open_receiver("--no-tune" not in sys.argv)
+    except Exception as problem:
+        sys.exit(f"could not open the receiver: {problem}")
+    window = Window(Board(), receiver)
+    window.show()
+    sys.exit(app.exec())

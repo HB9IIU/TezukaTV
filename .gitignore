@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+
+# downloaded or copied from others (see README)
+OpenReceiver/
+vendor/
+otsdr/
+tools/
+
+# built programs
+*.exe
+*.dll
+decoder/obj/
+decoder/rust-target/
+
+# recordings, pictures and other data
+multi-cache/
+*.sigmf
+*.cf32
+*.cs16
+*.ts
+*.npy
+*.npz
+*.bin
+*.png
+*.log
+*.err
+*.csv
+*.ini
+
+# personal settings
+ignored.json

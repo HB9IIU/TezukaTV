@@ -1,0 +1,7 @@
+numpy
+PyQt6
+pyqtgraph
+mpv
+websockets
+paho-mqtt
+matplotlib
