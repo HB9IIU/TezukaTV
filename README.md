@@ -1,3 +1,5 @@
+![TezukaTV](assets/banner.png)
+
 # TezukaTV
 
 QO-100 wideband DATV receiver for Windows: live spectrum, one picture (MANUAL) or a picture for
@@ -10,7 +12,8 @@ Tested only with a FISHBall / PlutoSky Z7020.
     .venv\Scripts\python -m pip install -r requirements.txt
     .venv\Scripts\python tezukatv.py
 
-The board's address, the radio settings and the LNB frequency are at the top of `tezukatv.py`.
+The board is found on the network by itself (`find_pluto.py`); its address is kept in `board.json`.
+The radio settings and the LNB frequency are at the top of `tezukatv.py`.
 
 ## Files needed that are not in this repository
 

@@ -24,6 +24,7 @@ multi-cache/
 *.npz
 *.bin
 *.png
+!assets/*.png
 *.log
 *.err
 *.csv
@@ -31,3 +32,4 @@ multi-cache/
 
 # personal settings
 ignored.json
+board.json

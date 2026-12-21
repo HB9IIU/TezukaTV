@@ -38,6 +38,14 @@ class ChannelStatus(c.Structure):
         + [(n, c.c_int32) for n in "roll_off_source inverted vcm isi on_gpu".split()])
 
 
+class RadioStatus(c.Structure):
+    _fields_ = [("sample_rate", c.c_double), ("samples", c.c_uint64), ("lost_samples", c.c_uint64),
+                ("sample_bits", c.c_int32), ("receiving", c.c_int32), ("note", c.c_char * 256),
+                ("peak_dbfs", c.c_float), ("gain_db", c.c_float), ("gain_min_db", c.c_float),
+                ("gain_max_db", c.c_float), ("clipped_samples", c.c_uint64), ("device", c.c_char * 160),
+                ("detail", c.c_char * 64)]
+
+
 def load():
     folder = HERE / "otsdr"
     # without this OnAir would take libiio from another program (PothosSDR) if one is installed
@@ -54,6 +62,7 @@ def load():
     dll.ots_set_channel.argtypes = [handle, number, c.c_double, c.c_double]
     dll.ots_read_ts.argtypes = [handle, number, c.c_char_p, number, number]
     dll.ots_get_channel_status.argtypes = [handle, number, c.POINTER(ChannelStatus)]
+    dll.ots_get_radio_status.argtypes = [handle, c.POINTER(RadioStatus)]
     return dll
 
 
@@ -75,6 +84,17 @@ def filter_off(host):
     """The board's narrow filter would give the spectrum sloped edges."""
     subprocess.run([str(IIO_ATTR), "-u", f"ip:{host}", "-c", "ad9361-phy", "voltage0", "filter_fir_en", "0"],
                    capture_output=True, timeout=15, creationflags=QUIET)
+
+
+def board_info(host):
+    """What the board says about itself: model, firmware, ..."""
+    try:
+        text = subprocess.run([str(IIO_ATTR), "-u", f"ip:{host}", "-C"], capture_output=True, text=True,
+                              timeout=8, creationflags=QUIET).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    pairs = (line.split(":", 1) for line in text.splitlines() if ":" in line)
+    return {name.strip(): value.strip() for name, value in pairs}
 
 
 class Receiver:
@@ -108,6 +128,11 @@ class Receiver:
     def channel(self, channel):
         status = ChannelStatus()
         self.dll.ots_get_channel_status(self.handle, channel, c.byref(status))
+        return status
+
+    def radio_status(self):
+        status = RadioStatus()
+        self.dll.ots_get_radio_status(self.handle, c.byref(status))
         return status
 
     def status(self, channel):

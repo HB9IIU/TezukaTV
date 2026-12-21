@@ -1,10 +1,10 @@
 """TezukaTV: the QO-100 spectrum in a window, with two modes (button top left, or the A key).
 
 MANUAL     click a station in the spectrum to watch it, click it again to stop
-AUTO       every station on the air gets a picture; sound only while pointing at one, a click shows one big
+AUTO       every station on the air gets a picture; sound only while pointing at one, a click opens one big in a window
 Right-click a picture or a station in the spectrum to ignore it, right-click it again to bring it back.
 
-python tezukatv.py             tunes the board, then shows the window
+python tezukatv.py             finds and tunes the board, then shows the window
 python tezukatv.py --no-tune   leaves the radio as it is
 """
 import ctypes
@@ -27,19 +27,23 @@ import numpy as np
 import mpv
 import pyqtgraph as pg
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QCursor, QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtGui import QCursor, QIcon, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 from websockets.sync.client import connect
 
+import find_pluto
 import live
 
-HOST = "192.168.0.41"
+VERSION = "1.0.0"
+HOST = None                    # the board's address: found at the start (find_pluto.py)
 # 12 million samples per second: wide enough that the beacon stays clear of the filter edge
 TUNE = {"rx_lo_frequency": 745_000_000, "sampling_frequency": 12_000_000,
         "rx_rf_bandwidth": 14_000_000}
 LNB_MHZ = 9750                 # downlink = frequency on the board + this
 TRANSPONDER = (740.5, 749.5)   # where to look, MHz on the board
 PLAYER_OPTIONS = {}            # extra settings for mpv (used by tests)
+TEXT = 17                      # size of the writing under the pictures: TEXT + 2 pixels
+LABEL = 14                     # size of the labels above the stations, pixels
 RATES = [33, 66, 125, 250, 333, 500, 1000, 1500, 2000]  # kS/s
 
 
@@ -259,7 +263,7 @@ class Screen(QFrame):
     clicked = pyqtSignal(object)  # the picture or its caption was clicked
     unwanted = pyqtSignal(object)  # ... with the right button
     wheel = pyqtSignal(int)       # the mouse wheel was turned over it: +1 or -1
-    CAPTION = 24                  # height of the caption
+    CAPTION = 32                  # height of the caption
     volume = 80                   # per cent, the same for all pictures
 
     def __init__(self, number, receiver, parent):
@@ -270,6 +274,7 @@ class Screen(QFrame):
         self.since = 0.0
         self.player = None
         self.message = ""  # what mpv is writing over the picture
+        self.packets, self.data_at = 0, -10.0  # video data received, and when the last of it came
         self.volume_until = 0.0    # the volume is written on the picture until then
         self.wheel.connect(self.turn)
         self.muted = True
@@ -278,7 +283,7 @@ class Screen(QFrame):
         self.picture.setStyleSheet("background: black;")
         self.text = QLabel(self)
         self.text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.text.setStyleSheet("font-size: 14px; color: #dddddd; border: none;")
+        self.text.setStyleSheet(f"font-size: {TEXT + 2}px; color: #dddddd; border: none;")
         self.border("")
 
     def border(self, colour):
@@ -334,6 +339,7 @@ class Screen(QFrame):
         if self.player is None:
             self.player = self.start_player()
         self.receiver.watch(self.number, downlink * 1e6, rate * 1000)
+        self.packets, self.data_at = 0, -10.0
         self.station, self.since = (downlink, rate), time.monotonic()
         self.serial += 1
         self.player.volume = Screen.volume
@@ -363,17 +369,29 @@ class Screen(QFrame):
             self.player = None
             self.message = ""
 
+    def worth_showing(self):
+        """For the mosaic: is there a picture, and did data for it arrive in the last 10 seconds?"""
+        return bool(self.decoding(10) and self.player and self.player.video_params)
+
+    def decoding(self, within=2):
+        """Did video data arrive in the last seconds? (the receiver's own "locked" flickers)"""
+        packets = self.receiver.channel(self.number).ts_packets
+        if packets != self.packets:
+            self.packets, self.data_at = packets, time.monotonic()
+        return time.monotonic() - self.data_at < within
+
     def show_status(self, known=""):
         """`known`: the name found earlier, used while this stream has not told it (yet)."""
         if self.station:
             channel = self.receiver.channel(self.number)
             name = channel.service.decode(errors="replace").strip() or known
-            wait = "" if channel.state == 2 else "   searching..."
+            wait = "" if channel.state == 2 or self.decoding() else "   searching..."
             self.text.setText(f"{name}   SR{self.station[1]}{wait}".strip())
             message = ""
             if not self.player.video_params:  # nothing to see yet: say why
                 message = "decoding, waiting for the picture" if channel.state == 2 else "looking for the signal"
-                message += " " + "." * (1 + int(time.monotonic() / 0.4) % 3)
+                lit = 1 + int(time.monotonic() / 0.4) % 3
+                message += " " + "." * lit + "\u00a0" * (3 - lit)
             if time.monotonic() < self.volume_until:
                 message = f"volume {Screen.volume} %"
             self.write(message)
@@ -411,11 +429,62 @@ class Stage(QWidget):
             row, column = divmod(index, columns)
             in_row = min(columns, len(screens) - row * columns)
             left = (self.width() - in_row * width) // 2  # a last row that is not full sits in the middle
-            screen.setGeometry(left + column * width, row * height, width, height)
-            screen.show()
+            if screen.parent() is self:  # not the one that is in the popup: its place stays free
+                screen.setGeometry(left + column * width, row * height, width, height)
+                screen.show()
 
     def resizeEvent(self, event):
         self.arrange(self.screens)
+
+
+HELP = """
+<table cellpadding="4">
+<tr><td><b>AUTO / MANUAL</b></td><td>button top left, or key <b>A</b></td></tr>
+<tr><td><b>AUTO</b></td><td>a picture for every station on the air</td></tr>
+<tr><td><b>MANUAL</b></td><td>one big picture</td></tr>
+<tr><td>Click a station in the spectrum</td><td>MANUAL: watch it, click again to stop</td></tr>
+<tr><td>Click a picture</td><td>AUTO: show it big in a window; click it again (or Esc) to close</td></tr>
+<tr><td>Point at a picture</td><td>hear it (the spectrum is silent)</td></tr>
+<tr><td>Mouse wheel on a picture</td><td>volume</td></tr>
+<tr><td>Right-click a picture or station</td><td>ignore it; right-click again to bring it back</td></tr>
+</table>
+<p><b>Line under a station:</b> <span style="color:#3ecf5a">green</span> being decoded,
+<span style="color:#f5a623">orange</span> not.<br>
+<b>Label:</b> ... searching the name, ??? no answer.</p>
+"""
+
+
+class Popup(QDialog):
+    """One picture of the mosaic, big. The running picture itself is moved in here and back, so it never stops."""
+
+    def __init__(self, main, tile):
+        super().__init__(main)
+        self.main, self.tile = main, tile
+        self.setWindowTitle("TezukaTV")
+        self.setStyleSheet("QDialog { background: #171513; }")
+        self.finished.connect(self.give_back)  # however it is closed
+        area = main.screen().availableGeometry()
+        width = min(round(area.width() * 0.75), round((area.height() * 0.8 - Screen.CAPTION) * 16 / 9))
+        self.resize(width, round((width - 4) * 9 / 16) + 4 + Screen.CAPTION)
+        self.move(area.center().x() - width // 2, area.center().y() - self.height() // 2)
+        self.show()
+        tile.setParent(self)
+        tile.setGeometry(self.rect())
+        tile.show()
+
+    def resizeEvent(self, event):
+        if self.tile:
+            self.tile.setGeometry(self.rect())
+
+    def give_back(self):
+        if self.tile:
+            self.tile.setParent(self.main.stage)
+            self.tile.show()
+            self.tile = None
+            self.main.stage.arrange(self.main.stage.screens)
+        if self.main.popup is self:
+            self.main.popup = None
+        self.deleteLater()
 
 
 class Window(QWidget):
@@ -434,12 +503,14 @@ class Window(QWidget):
         self.greys = []        # what greys out the ignored stations
         self.tiles = []        # the screens of the mosaic, ordered by frequency
         self.hovered = None
+        self.popup = None      # the station shown big, if any
+        self.card = None       # the help window
         self.wanted_width = 1200   # as wide as the user made the window
         self.fitted = None         # the size fit() gave the window
         self.settle = QTimer(self)  # fits the window once the user has stopped dragging it
         self.settle.setSingleShot(True)
         self.settle.timeout.connect(self.fit)
-        self.setWindowTitle("TezukaTV - QO-100 wideband")
+        self.setWindowTitle(f"TezukaTV - ver. {VERSION} - by HB9IIU")
         self.resize(1200, 860)
         self.setStyleSheet("Window { background: #171513; }")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -456,7 +527,9 @@ class Window(QWidget):
         self.plot.setXRange(TRANSPONDER[0] - 0.3 + LNB_MHZ, TRANSPONDER[1] + 0.3 + LNB_MHZ, padding=0)
         self.fill = self.plot.plot(pen=None, fillLevel=0, brush=(80, 160, 255, 65))
         self.curve = self.plot.plot(pen=pg.mkPen("#6eb4ff", width=1.3), connect="finite")
+        # a line under each station: orange, green while its video is being decoded
         self.bars = self.plot.plot(pen=pg.mkPen("#f5a623", width=6), connect="pairs")
+        self.green = self.plot.plot(pen=pg.mkPen("#3ecf5a", width=6), connect="pairs")
         self.noise_line = self.plot.plot(pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine))
         self.floor, self.top = None, None  # height of the picture, changed only gently
         # the station being watched (or pointed at) is painted orange
@@ -484,13 +557,21 @@ class Window(QWidget):
         # the only button: what the app is doing now; click it (or press A) to change
         self.button = QPushButton("MANUAL", self.plot)
         self.button.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
-                                  " border-radius: 4px; padding: 3px 12px; font-weight: bold; }")
+                                  " border-radius: 5px; padding: 4px 14px; font-weight: bold; font-size: 18px; }")
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.button.move(8, 8)
         self.button.clicked.connect(lambda: self.set_mode(not self.automatic))
+        self.help = QPushButton("?", self.plot)
+        self.help.setStyleSheet("QPushButton { color: #f5a623; background: #2a2724; border: 1px solid #f5a623;"
+                                " border-radius: 17px; font-weight: bold; font-size: 20px; }")
+        self.help.setFixedSize(34, 34)
+        self.help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.help.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.help.clicked.connect(self.show_help)
         QShortcut(QKeySequence("A"), self).activated.connect(lambda: self.set_mode(not self.automatic))
-        self.set_mode(False)
+        self.set_mode(True)  # start with the mosaic
+        self.place_help()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.redraw)
@@ -499,12 +580,50 @@ class Window(QWidget):
         self.ears.timeout.connect(self.follow_mouse)
         self.ears.start(150)
 
+    def place_help(self):
+        self.help.move(self.button.x() + self.button.width() + 8,
+                       self.button.y() + (self.button.height() - self.help.height()) // 2)
+
+    def about_the_board(self):
+        radio_now = self.receiver.radio_status()
+        settings = self.board.settings or {}
+        board = live.board_info(HOST)
+        rows = [("Address", HOST),
+                ("Model", board.get("hw_model", "")),
+                ("Firmware", board.get("fw_version", "")),
+                ("Centre", f"{settings.get('rx_lo_frequency', 0) / 1e6 + LNB_MHZ:.3f} MHz (LNB {LNB_MHZ} MHz)"),
+                ("Sample rate", f"{radio_now.sample_rate / 1e6:.1f} MS/s, {radio_now.sample_bits} bit"),
+                ("Gain", f"{settings.get('rx_gain', 0):.0f} dB ({settings.get('rx_gain_mode', '?')})"),
+                ("Samples lost", f"{radio_now.lost_samples}")]
+        lines = "".join(f"<tr><td><b>{name}</b></td><td>{value}</td></tr>" for name, value in rows if value)
+        return f'<h3 style="color:#f5a623">Board</h3><table cellpadding="4">{lines}</table>'
+
+    def show_help(self):
+        if self.card and self.card.isVisible():  # already open: just bring it to the front
+            self.card.raise_()
+            self.card.activateWindow()
+            return
+        card = QDialog(self)
+        card.setWindowTitle("TezukaTV - help")
+        card.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 19px; }")
+        text = QLabel(HELP + self.about_the_board())
+        text.setTextFormat(Qt.TextFormat.RichText)
+        layout = QVBoxLayout(card)
+        layout.addWidget(banner())
+        layout.addWidget(text)
+        self.card = card
+        card.show()
+
     # ------------------------------------------------------------------ the two modes
 
     def set_mode(self, automatic):
+        if self.popup:
+            self.popup.close()
         self.automatic = automatic
         self.button.setText("AUTO" if automatic else "MANUAL")
         self.button.adjustSize()
+        if hasattr(self, "help"):
+            self.place_help()
         self.marker.hide()
         self.hovered = None
         if automatic:
@@ -531,7 +650,7 @@ class Window(QWidget):
             self.settle.start(300)  # still being dragged
             return
         spectrum = 200 if self.automatic else 330
-        count = len(self.tiles) if self.automatic else 1
+        count = len(self.stage.screens) if self.automatic else 1
         self.plot.setFixedHeight(spectrum)
         if not count:
             return
@@ -568,7 +687,7 @@ class Window(QWidget):
         old = self.fitted
         if old and event.size().width() == old.width() and not self.isMaximized():
             # only the height was dragged: take the width that goes with it
-            count = len(self.tiles) if self.automatic else 1
+            count = len(self.stage.screens) if self.automatic else 1
             rows = math.ceil(count / math.ceil(math.sqrt(count))) if count else 1
             stage = event.size().height() - (200 if self.automatic else 330) - 18
             self.wanted_width = max(600, round((stage / rows - 4 - Screen.CAPTION) * 16 / 9 + 4)
@@ -577,7 +696,13 @@ class Window(QWidget):
             self.wanted_width = event.size().width()
         self.settle.start(300)
 
+    def popped(self):
+        """The picture that is in the popup, or None."""
+        return self.popup.tile if self.popup else None
+
     def remove(self, tile):
+        if tile is self.popped():
+            self.popup.close()
         tile.close_player()
         tile.hide()
         tile.deleteLater()
@@ -586,13 +711,11 @@ class Window(QWidget):
         """One picture for every station on the air."""
         now = time.monotonic()
         stations = self.names.known  # includes those only gone for a few seconds: no flicker
-        changed = False
         for tile in list(self.tiles):
             if not any(abs(e["mhz"] - tile.station[0]) < 0.15 and e["rate"] == tile.station[1]
                        and not self.ignored.has(e["name"], e["mhz"]) for e in stations):
                 self.remove(tile)
                 self.tiles.remove(tile)
-                changed = True
         for e in stations:
             if self.ignored.has(e["name"], e["mhz"]):
                 continue
@@ -603,7 +726,7 @@ class Window(QWidget):
             if not free:
                 break
             tile = Screen(free[0], self.receiver, self.stage)
-            tile.show()
+            tile.hide()
             try:
                 tile.play(e["mhz"], e["rate"])
             except RuntimeError as problem:
@@ -613,27 +736,41 @@ class Window(QWidget):
             tile.clicked.connect(self.picture_clicked)
             tile.unwanted.connect(self.picture_unwanted)
             self.tiles.append(tile)
-            changed = True
-        if changed:
-            self.tiles.sort(key=lambda t: t.station[0])
-            self.stage.arrange(self.tiles)
+        self.tiles.sort(key=lambda t: t.station[0])
+        shown = [t for t in self.tiles if t.worth_showing()]
+        if shown != [t for t in self.stage.screens if t is not self.single]:
+            for tile in self.tiles:
+                if tile is self.popped():
+                    continue
+                if tile not in shown:
+                    tile.hide()
+                elif tile.isHidden():
+                    tile.since = now  # for the orange "new" frame
+            self.stage.arrange(shown)
             self.fit()
 
-    def mouse_is_here(self):
+    def mouse_is_here(self, window=None):
         """Is the mouse on this window, with nothing else in front of it at that spot?"""
         user32 = ctypes.windll.user32
         point = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(point))
         under = user32.WindowFromPoint(point)
-        return bool(under) and user32.GetAncestor(under, 2) == int(self.winId())  # 2: the top window of it
+        return bool(under) and user32.GetAncestor(under, 2) == int((window or self).winId())  # 2: the top window of it
 
     def follow_mouse(self):
         """Sound only while the mouse is here: in MANUAL anywhere on the window, in AUTO on a picture."""
+        big = self.popped()
+        if big:  # only the big one may be heard
+            self.hovered = big
+            heard = self.mouse_is_here(self.popup)
+            for tile in self.tiles:
+                tile.sound(heard and tile is big)
+            return
         here = self.mouse_is_here()
         if not self.automatic:
             self.single.sound(here)
             return
-        over = [t for t in self.tiles if here and t.rect().contains(t.mapFromGlobal(QCursor.pos()))]
+        over = [t for t in self.tiles if here and t.isVisible() and t.rect().contains(t.mapFromGlobal(QCursor.pos()))]
         self.hovered = over[0] if over else None
         for tile in self.tiles:
             tile.sound(tile is self.hovered)
@@ -642,11 +779,14 @@ class Window(QWidget):
             tile.border("#f5a623" if now - tile.since < self.NEW else "#ffffff" if tile is self.hovered else "")
 
     def picture_clicked(self, screen):
-        """A click on a picture of the mosaic: show this one big."""
-        if self.automatic and screen.station:
-            downlink, rate = screen.station
-            self.set_mode(False)
-            self.watch(downlink, rate)
+        """A click on a picture of the mosaic: show it big. A click on the big one: back to its place."""
+        if not (self.automatic and screen.station):
+            return
+        previous = self.popped()
+        if self.popup:
+            self.popup.close()
+        if screen is not previous:
+            self.popup = Popup(self, screen)
 
     def ignore(self, downlink, rate):
         station = self.names.find(downlink, rate)
@@ -708,7 +848,8 @@ class Window(QWidget):
             station = self.names.entry(float(centre) + LNB_MHZ, rate)
             name = station["name"]
             if not name and self.names.searching(station):
-                name = "." * (1 + int(time.monotonic() / 0.4) % 3)  # a hidden channel is looking
+                lit = 1 + int(time.monotonic() / 0.4) % 3  # a hidden channel is looking
+                name = "." * lit + f'<span style="color: #171513">{"." * (3 - lit)}</span>'
             elif not name and station["fails"]:
                 name = "???"  # looked, no answer
             lines = f"{name}<br>SR{rate}" if name else f"SR{rate}"
@@ -720,13 +861,19 @@ class Window(QWidget):
                                       pen=pg.mkPen("#777777", width=1.5), brush=(60, 58, 56, 255))
                 self.greys.append(grey)
             label = pg.TextItem(anchor=(0.5, 1), color="w")
-            label.setHtml(f'<div style="text-align: center; color: {colour};">{lines}</div>')
-            label.setTextWidth(100)  # a fixed width, so the lines can be centred in it
+            label.setHtml(f'<div style="text-align: center; color: {colour}; font-size: {LABEL}px;">{lines}</div>')
+            label.setTextWidth(LABEL * 11)  # a fixed width, so the lines can be centred in it
             label.setPos(float(centre) + LNB_MHZ, float(top))
             self.plot.addItem(label)
             self.labels.append(label)
-        ends = [float(v) + LNB_MHZ for _, low, high, _, _ in self.signals for v in (low, high)]
-        self.bars.setData(ends, [self.floor + 0.35] * len(ends))
+
+        playing = [t.station[0] for t in (self.tiles if self.automatic else [self.single]) if t.station and t.decoding()]
+        lines = {False: [], True: []}
+        for centre, low, high, _, _ in self.signals:
+            on = any(abs(float(centre) + LNB_MHZ - mhz_) < 0.15 for mhz_ in playing)
+            lines[on] += [float(low) + LNB_MHZ, float(high) + LNB_MHZ]
+        for bar, ends in ((self.bars, lines[False]), (self.green, lines[True])):
+            bar.setData(ends, [self.floor + 0.35] * len(ends))
 
         if self.automatic:
             self.update_mosaic()
@@ -778,12 +925,125 @@ class Window(QWidget):
         super().closeEvent(event)
 
 
+def banner(width=460):
+    """The logo with the name, for the start window and the help."""
+    label = QLabel()
+    label.setPixmap(QPixmap(str(HERE / "assets" / "banner.png")).scaledToWidth(
+        width, Qt.TransformationMode.SmoothTransformation))
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setStyleSheet("padding: 0px;")
+    return label
+
+
+def while_showing(text, job):
+    """Run job() in the background while a small window says what is going on. Closing the window quits."""
+    card = QDialog()
+    card.setWindowTitle(f"TezukaTV - ver. {VERSION} - by HB9IIU")
+    card.setStyleSheet("QDialog { background: #171513; } QLabel { color: #dddddd; font-size: 20px; padding: 24px; }")
+    label = QLabel(text)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    layout = QVBoxLayout(card)
+    layout.addWidget(banner())
+    layout.addWidget(label)
+    card.setMinimumWidth(480)
+    card.show()
+    outcome = {}
+
+    def work():
+        try:
+            outcome["result"] = job()
+        except Exception as error:
+            outcome["error"] = error
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    start = time.monotonic()
+    while worker.is_alive():
+        if not card.isVisible():
+            sys.exit()
+        lit = 1 + int((time.monotonic() - start) / 0.4) % 3
+        label.setText(f'{text} {"." * lit}<span style="color: #171513">{"." * (3 - lit)}</span>')
+        QApplication.processEvents()
+        time.sleep(0.05)
+    card.hide()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+class NoBoard(QDialog):
+    """Shown when there is no board to talk to: search again, type its address, or give up."""
+
+    def __init__(self, problem):
+        super().__init__()
+        self.host = None
+        self.setWindowTitle(f"TezukaTV - ver. {VERSION} - by HB9IIU")
+        self.setStyleSheet("QDialog { background: #171513; }"
+                           "QLabel { color: #dddddd; font-size: 19px; }"
+                           "QLineEdit { font-size: 19px; padding: 4px; }"
+                           "QPushButton { font-size: 18px; padding: 6px 18px; }")
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.addWidget(banner())
+        self.message = QLabel(problem)
+        self.message.setWordWrap(True)
+        layout.addWidget(self.message)
+        layout.addWidget(QLabel("Check that the board is switched on and connected to the network.\n\n"
+                                "Its address, if you know it:"))
+        self.address = QLineEdit(find_pluto.saved() or "")
+        self.address.setPlaceholderText("leave empty to search the network")
+        layout.addWidget(self.address)
+        row = QHBoxLayout()
+        row.addStretch()
+        again = QPushButton("Try again")
+        again.setDefault(True)
+        again.clicked.connect(self.try_again)
+        quit_ = QPushButton("Quit")
+        quit_.clicked.connect(self.reject)
+        row.addWidget(again)
+        row.addWidget(quit_)
+        layout.addLayout(row)
+        self.setMinimumWidth(480)
+
+    def try_again(self):
+        typed = self.address.text().strip()
+
+        def look():
+            if typed and find_pluto.has_tezuka(typed, 2):
+                return find_pluto.remember(typed)
+            return find_pluto.find()
+
+        self.hide()
+        host = while_showing("Looking for a board with Tezuka firmware", look)
+        if host:
+            self.host = host
+            self.accept()
+        else:
+            self.message.setText("Still no board with Tezuka found.")
+            self.show()
+
+
 if __name__ == "__main__":
+    # without this Windows shows Python's icon on the taskbar
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HB9IIU.TezukaTV")
     app = QApplication(sys.argv)
-    try:
-        receiver = open_receiver("--no-tune" not in sys.argv)
-    except Exception as problem:
-        sys.exit(f"could not open the receiver: {problem}")
+    app.setWindowIcon(QIcon(str(HERE / "assets" / "tezukatv.ico")))
+    app.setQuitOnLastWindowClosed(False)  # the small windows come and go before the main one is there
+    HOST = while_showing("Looking for a board with Tezuka firmware", find_pluto.find)
+    problem = "No board with Tezuka found on the network."
+    receiver = None
+    while receiver is None:
+        if HOST:
+            try:
+                receiver = while_showing(f"Connecting to {HOST}", lambda: open_receiver("--no-tune" not in sys.argv))
+                break
+            except Exception as error:
+                problem = f"The board at {HOST} could not be opened: {error}"
+        box = NoBoard(problem)
+        if not box.exec():
+            sys.exit()
+        HOST = box.host
+    app.setQuitOnLastWindowClosed(True)
     window = Window(Board(), receiver)
     window.show()
     sys.exit(app.exec())
