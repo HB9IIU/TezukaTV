@@ -460,7 +460,7 @@ CREDITS = f"""
 <h3 align="center" style="color:#f5a623">Thanks</h3>
 <p align="center">TezukaTV stands on the work of these people.</p>
 <table align="center" cellpadding="4">
-<tr><td><b>Tezuka</b> firmware</td><td>F5OEO</td><td>{link("https://github.com/F5OEO/tezuka_fw", "github")}</td></tr>
+<tr><td><b>Tezuka</b> firmware</td><td>&Eacute;variste Courjaud, F5OEO</td><td>{link("https://github.com/F5OEO/tezuka_fw", "github")}</td></tr>
 <tr><td><b>Maia SDR</b>, the spectrum</td><td>Daniel Est&eacute;vez, EA4GPZ</td><td>{link("https://github.com/maia-sdr/maia-sdr", "github")}</td></tr>
 <tr><td><b>OnAir</b>, the DATV receiver</td><td>Kristijonas Adomaitis<br>and the OnAir contributors</td><td>{link("https://github.com/adswill/OnAir-SDR", "github")}</td></tr>
 <tr><td><b>ot_sdr</b>, several stations at once</td><td>DH1RK</td><td>{link("https://github.com/DH1RK/ot-sdr-core", "github")}</td></tr>
